@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+._*
+*.wav
+*.log
+# local configuration (copy mac/config.example.json)
+mac/config.json
+# private deployment configuration and notes: never tracked, never published
+private/

@@ -1,0 +1,15 @@
+{
+  "remote_host": "receiver.local",
+  "remote_user": "pi",
+  "ssh_key": "~/.ssh/ssh_audio_bridge_ed25519",
+  "known_hosts_file": null,
+  "remote_dir": "~/ssh-audio-bridge",
+  "sink_target": null,
+  "flag_file": null,
+  "switch_command": null,
+  "device": "BlackHole 2ch",
+  "app_title": "SAB",
+  "output_label": "Output",
+  "bridge_label": "bridge",
+  "other_label": "other app"
+}

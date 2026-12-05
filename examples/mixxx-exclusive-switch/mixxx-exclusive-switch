@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Example ssh-audio-bridge switch: give one ALSA output to either Mixxx or the bridge.
+
+    mixxx-exclusive-switch on       # stop Mixxx, hand the output to the bridge
+    mixxx-exclusive-switch off      # stop the bridge's sink, start Mixxx again
+    mixxx-exclusive-switch toggle
+    mixxx-exclusive-switch status   # one JSON line (the switch contract)
+
+Use it when Mixxx opens the sound card directly through ALSA (exclusive), so only one
+program can play at a time. It implements the ssh-audio-bridge switch contract:
+
+    <switch_command> on|off|status
+    status prints one JSON line containing {"enabled": bool, "playing": bool,
+    "other_running": bool}
+
+and writes the flag file that bridge/remote.sh reads on every (re)connect. Set the
+Mac config's "flag_file" to the same path and "switch_command" to this script.
+
+Settings (environment variables; all optional except as noted):
+    SAB_SWITCH_FLAG_FILE   flag file; relative = under $XDG_RUNTIME_DIR (or
+                           /run/user/<uid>). Default: ssh-audio-bridge/enabled.
+                           Must equal "flag_file" in the Mac config.
+    SAB_SWITCH_ALSA_CARD   ALSA card id (see /proc/asound/cards), e.g. "MyCard".
+                           Used to tell whether the card is playing and to wait for
+                           Mixxx to release it. Without it, "playing" means "a bridge
+                           sink process is running".
+    SAB_SWITCH_MIXXX_BIN   how Mixxx appears in the process list: an absolute path
+                           (matched against argv[0]) or a program name (matched
+                           against its basename). Default: mixxx.
+    SAB_SWITCH_MIXXX_CMD   command that starts Mixxx on "off" (it must set up its own
+                           display environment, e.g. a small launcher script).
+                           Default: SAB_SWITCH_MIXXX_BIN. Set to "" to not start Mixxx.
+    SAB_SWITCH_SINK_MATCH  extra text identifying the bridge's pw-cat process (e.g.
+                           the sink_target node name). Default: any pw-cat started
+                           with --target.
+    SAB_SWITCH_LOG         log file. Default: <runtime dir>/ssh-audio-bridge/switch.log
+    SAB_SWITCH_PROC_ROOT   process table root, for tests. Default: /proc
+
+The flag lives in the runtime directory, so after a reboot it is gone: the machine
+always starts with Mixxx owning the card.
+"""
+
+import fcntl
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ENV = os.environ
+RUNDIR = Path(ENV.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+PROC = Path(ENV.get("SAB_SWITCH_PROC_ROOT", "/proc"))
+
+
+def _runpath(p):
+    p = Path(p)
+    return p if p.is_absolute() else RUNDIR / p
+
+
+FLAG = _runpath(ENV.get("SAB_SWITCH_FLAG_FILE") or "ssh-audio-bridge/enabled")
+LOCK = FLAG.with_name(FLAG.name + ".lock")
+LOG = Path(ENV.get("SAB_SWITCH_LOG") or RUNDIR / "ssh-audio-bridge" / "switch.log")
+CARD = ENV.get("SAB_SWITCH_ALSA_CARD", "")
+MIXXX_BIN = ENV.get("SAB_SWITCH_MIXXX_BIN") or "mixxx"
+MIXXX_CMD = ENV.get("SAB_SWITCH_MIXXX_CMD", MIXXX_BIN)
+SINK_MATCH = ENV.get("SAB_SWITCH_SINK_MATCH", "")
+PCM_STATUS = PROC / "asound" / CARD / "pcm0p" / "sub0" / "status" if CARD else None
+
+
+def log(msg):
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def atomic_write(path, text):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def enabled():
+    try:
+        return FLAG.read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def procs(match):
+    """PIDs whose argv satisfies match(argv); never ourselves."""
+    out = []
+    try:
+        entries = list(PROC.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            argv = [a.decode(errors="replace") for a in
+                    (entry / "cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        if argv and match(argv):
+            out.append(int(entry.name))
+    return sorted(out)
+
+
+def is_mixxx(argv):
+    if os.path.isabs(MIXXX_BIN):
+        return argv[0] == MIXXX_BIN
+    return os.path.basename(argv[0]) == MIXXX_BIN
+
+
+def is_receiver(argv):
+    return any(os.path.basename(a) == "receiver.py" for a in argv[:3]) and \
+        "--transport" in argv and "stdin" in argv
+
+
+def is_bridge_sink(argv):
+    if os.path.basename(argv[0]) != "pw-cat" or "--target" not in argv:
+        return False
+    return SINK_MATCH in " ".join(argv) if SINK_MATCH else True
+
+
+def is_bridge(argv):
+    return is_receiver(argv) or is_bridge_sink(argv)
+
+
+def pcm_status():
+    if PCM_STATUS is None:
+        return ""
+    try:
+        return PCM_STATUS.read_text()
+    except OSError:
+        return ""
+
+
+def playing():
+    if PCM_STATUS is not None:
+        return "RUNNING" in pcm_status()
+    return bool(procs(is_bridge_sink))
+
+
+def kill_and_wait(match, what, timeout):
+    pids = procs(match)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + timeout
+    while procs(match) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = procs(match)
+    if left:
+        log(f"{what} still running after {timeout}s: {left}")
+        return False
+    if pids:
+        log(f"stopped {what}: {pids}")
+    return True
+
+
+def wait_for(pred, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.2)
+    return pred()
+
+
+def card_closed():
+    return PCM_STATUS is None or pcm_status().strip() in ("closed", "")
+
+
+def turn_on():
+    atomic_write(FLAG, "1\n")
+    if not kill_and_wait(is_mixxx, "Mixxx", 15):
+        atomic_write(FLAG, "0\n")
+        log("Mixxx would not stop; bridge left OFF")
+        return 1
+    if not wait_for(card_closed, 5):
+        log("output not released after Mixxx exit")
+    # Drop the current (discarding) receiver: the sender reconnects and remote.sh
+    # now starts the real sink.
+    kill_and_wait(is_receiver, "bridge receiver", 5)
+    if wait_for(playing, 15):
+        log("bridge ON: playing")
+        return 0
+    log("bridge ON but not playing yet (is the sender running?)")
+    return 2
+
+
+def turn_off():
+    atomic_write(FLAG, "0\n")
+    kill_and_wait(is_bridge, "bridge receiver/sink", 5)
+    if not wait_for(card_closed, 15):
+        log("output still open after 15s; starting Mixxx anyway")
+    if not MIXXX_CMD.strip():
+        return 0
+    try:
+        with open(os.devnull, "rb") as devnull, LOG.open("a") as out:
+            subprocess.Popen(shlex.split(MIXXX_CMD), stdin=devnull, stdout=out,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        log(f"could not start Mixxx ({MIXXX_CMD!r}): {e}")
+        return 1
+    log("Mixxx started")
+    return 0
+
+
+def status():
+    return {"enabled": enabled(), "playing": playing(),
+            "other_running": bool(procs(is_mixxx)),
+            "bridge": procs(is_bridge), "mixxx": procs(is_mixxx)}
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(status()))
+        return 0
+    if cmd not in ("on", "off", "toggle"):
+        print(__doc__, file=sys.stderr)
+        return 64
+    LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(LOCK, "a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("switch already in progress", file=sys.stderr)
+            return 75
+        if cmd == "toggle":
+            cmd = "off" if enabled() else "on"
+        log(f"switch {cmd}")
+        return turn_on() if cmd == "on" else turn_off()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Test double for pw-cat -p: consumes stdin at real-time rate like a DAC and writes
+the audio to a file.
+
+FAKE_PWCAT_OUT   output file for the raw s16le audio (default /tmp/pwcat.out)
+FAKE_PWCAT_ARGV  file that gets one JSON line with argv per start (default /tmp/pwcat.argv)
+"""
+import json
+import os
+import sys
+import time
+
+argv = sys.argv[1:]
+with open(os.environ.get("FAKE_PWCAT_ARGV", "/tmp/pwcat.argv"), "a") as f:
+    f.write(json.dumps(argv) + "\n")
+
+
+def opt(name, default):
+    return int(argv[argv.index(name) + 1]) if name in argv else default
+
+
+bps = opt("--rate", 48000) * opt("--channels", 2) * 2
+inp = sys.stdin.buffer
+nxt = time.monotonic()
+with open(os.environ.get("FAKE_PWCAT_OUT", "/tmp/pwcat.out"), "ab") as out:
+    while True:
+        d = inp.read(4096)
+        if not d:
+            break
+        out.write(d)
+        out.flush()
+        now = time.monotonic()
+        if now > nxt + 0.02:
+            nxt = now
+        nxt += len(d) / bps
+        if nxt > time.monotonic():
+            time.sleep(nxt - time.monotonic())
